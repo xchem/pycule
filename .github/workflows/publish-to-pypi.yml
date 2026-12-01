@@ -15,15 +15,15 @@ jobs:
       max-parallel: 3
       matrix:
         python-version:
-          - 3.11.6
-          - 3.10.13
+          - "3.11"
+          - "3.12"
         os:
           - ubuntu-latest
 
     steps:
       - uses: actions/checkout@master
       - name: Python setup ${{ matrix.python-version }}
-        uses: actions/setup-python@v1
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build dist
@@ -31,7 +31,8 @@ jobs:
           python setup.py sdist
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
-        # with:
-        #   user: __token__
-        #   password: ${{ secrets.PCULE_PYPI_APIKEY }}
-        #   skip_existing: true
+        with:
+          # The sdist built by each matrix entry is identical (it isn't tied to a
+          # Python version), so the second matrix job's upload is a harmless
+          # duplicate rather than a failure.
+          skip-existing: true
