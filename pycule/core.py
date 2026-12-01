@@ -1,45 +1,76 @@
 """Core MCule API module."""
 from __future__ import absolute_import, division, print_function, unicode_literals
+import base64
 import logging
 import requests
 import json
-from typing import Optional
+import time
+import uuid
+from typing import List, Optional, Union
 
 from .urls import EnamineRoutes, MCuleRoutes, UltimateMCuleRoutes
 from .callbacks import default_on_success
-from .decorators import enamine_api_limits, mcule_api_limits, response_handling
+from .decorators import (
+    enamine_rate_limit_retry,
+    handle_response,
+    mcule_api_limits,
+    response_handling,
+)
 
 LOGGER = logging.getLogger("mcule:core")
+
+# Enamine recommends not querying more than 2000 items at once on the Code
+# Search endpoint. The same limit is applied conservatively as the default
+# batch size for the other exact-match searches (CAS, MFCD, exact SMILES).
+ENAMINE_DEFAULT_BATCH_SIZE = 2000
+
+ENAMINE_DELAYED_RESULT_POLL_INTERVAL_SECONDS = 1.0
+ENAMINE_DELAYED_RESULT_TIMEOUT_SECONDS = 300.0
 
 
 class EnamineWrapper:
     """
-    Python wrapper for Enamine API wrapper to access the API requests.
+    Python wrapper for the EnamineStore API (https://enaminestore.com/documentation).
+
+    Authentication uses short-lived JWT tokens exchanged via a sign-in/refresh
+    flow (handled transparently). Code/CAS/MFCD/exact-SMILES searches accept
+    many identifiers per call and are automatically split into batches of
+    ``batch_size`` items. Substructure and similarity searches only accept a
+    single query structure per call and use Enamine's "delayed results"
+    mechanism, which this wrapper polls to completion.
     """
 
     def __init__(
         self,
-        username: str,
+        email: str,
         password: str,
         logger: Optional[logging.Logger] = None,
         base_url: Optional[str] = None,
+        batch_size: int = ENAMINE_DEFAULT_BATCH_SIZE,
     ):
         """
         EnamineWrapper constructor.
         Args:
-
-            username (str): Username on Enaminestore.
-            password (str): Password on Enaminestore.
+            email (str): Email registered on EnamineStore.
+            password (str): Password on EnamineStore.
             logger (logging.Logger, optional): a logger.
                 Defaults to None, a.k.a using a default logger.
             base_url (str, optional): base url for the service. If not provided it will default to
-                the environment variable ENAMINE_BASE_URL or https://www.enaminestore.com/api
+                the environment variable ENAMINE_BASE_URL or https://enaminestore.com
+            batch_size (int): maximum number of identifiers/SMILES sent per request on the
+                batchable exact-match searches. Enamine recommends not exceeding 2000 items
+                per Code Search call; the same limit is applied by default to the other
+                batchable searches too.
         """
-        self._username = username
+        self._email = email
         self._password = password
         self.logger = logger if logger else LOGGER
-        self.headers = self._construct_headers()
         self.routes = EnamineRoutes(base_url)
+        self.batch_size = batch_size
+        # Identifies this client instance to the delayed-results/SSE mechanism.
+        self._client_application_uuid = str(uuid.uuid4())
+        self._auth_token: Optional[str] = None
+        self._refresh_token: Optional[str] = None
 
     def set_base_url(self, base_url: str) -> None:
         """
@@ -49,122 +80,323 @@ class EnamineWrapper:
         """
         self.routes.base_url = base_url
 
-    def _construct_headers(self) -> dict:
-        """
-        Construct header, required for all requests.
-        Returns:
-            dict: dictionary containing the "Content-Type" and the
-                  "Authorization".
-        """
-        return {
-            "Authorization": "login={}, pass={}".format(self._username, self._password),
-        }
+    @staticmethod
+    def _base64_encode(value: str) -> str:
+        """Base64 encode a value as required by the sign-in/refresh endpoints."""
+        return base64.b64encode(value.encode("utf-8")).decode("utf-8")
 
-    @response_handling(success_status_code=200, on_success=default_on_success)
-    @enamine_api_limits
-    def compoundidsearch(
-        self, compound_id: str, currency: str = "USD", catalogue: str = "BB"
-    ) -> requests.models.Response:
+    def _store_tokens(self, response: requests.models.Response) -> None:
+        """Extract and store the auth cookie and refresh token from a sign-in/refresh response."""
+        auth_token = response.cookies.get("ENAMINESTOREAUTH")
+        if auth_token is None:
+            raise RuntimeError(
+                "Enamine authentication response did not contain an ENAMINESTOREAUTH cookie"
+            )
+        self._auth_token = auth_token
+        self._refresh_token = response.json()["refreshToken"]
+
+    def _sign_in(self) -> None:
+        """Authenticate with email/password and store the resulting tokens."""
+        response = requests.post(
+            url=self.routes.signin_url,
+            json={
+                "email": self._base64_encode(self._email),
+                "password": self._base64_encode(self._password),
+                "remember": True,
+            },
+        )
+        response.raise_for_status()
+        self._store_tokens(response)
+
+    def _refresh_auth(self) -> None:
+        """Exchange the refresh token for a new auth cookie / refresh token pair."""
+        response = requests.post(
+            url=self.routes.refresh_url,
+            json={"refreshToken": self._refresh_token},
+        )
+        response.raise_for_status()
+        self._store_tokens(response)
+
+    @enamine_rate_limit_retry
+    def _http(self, method: str, url: str, **kwargs) -> requests.models.Response:
+        """Perform a single authenticated HTTP call, retrying on HTTP 429."""
+        cookies = kwargs.pop("cookies", {})
+        cookies["ENAMINESTOREAUTH"] = self._auth_token
+        return requests.request(method=method, url=url, cookies=cookies, **kwargs)
+
+    def _request(self, method: str, url: str, **kwargs) -> requests.models.Response:
         """
-        This search returns information about queried compound and all available stereoisomers or salts of it.
+        Perform an authenticated HTTP call, signing in lazily and refreshing /
+        re-authenticating once if the current token has expired (HTTP 401).
+        """
+        if self._auth_token is None:
+            self._sign_in()
+        response = self._http(method, url, **kwargs)
+        if response.status_code == 401:
+            try:
+                self._refresh_auth()
+            except requests.exceptions.RequestException:
+                self._sign_in()
+            response = self._http(method, url, **kwargs)
+        return response
+
+    @staticmethod
+    def _as_list(compounds: Union[str, List[str]]) -> List[str]:
+        return [compounds] if isinstance(compounds, str) else list(compounds)
+
+    def _chunks(self, compounds: Union[str, List[str]]) -> List[List[str]]:
+        """Split a list of compounds into batches of at most ``self.batch_size`` items."""
+        items = self._as_list(compounds)
+        return [
+            items[index : index + self.batch_size]
+            for index in range(0, len(items), self.batch_size)
+        ]
+
+    @staticmethod
+    def _build_body(
+        chunk: List[str],
+        currency: str,
+        include: Optional[List[str]],
+        criterias: Optional[dict],
+    ) -> dict:
+        body: dict = {
+            "compounds": chunk[0] if len(chunk) == 1 else chunk,
+            "currency": currency,
+        }
+        if include:
+            body["include"] = include
+        if criterias:
+            body["criterias"] = criterias
+        return body
+
+    def _poll_delayed_result(self, delayed_result_uuid: str) -> dict:
+        """Poll a delayed result until it completes, fails, or times out."""
+        headers = {"client-application-uuid": self._client_application_uuid}
+        deadline = time.monotonic() + ENAMINE_DELAYED_RESULT_TIMEOUT_SECONDS
+        url = self.routes.delayedresult_url.format(
+            delayed_result_uuid=delayed_result_uuid
+        )
+        while True:
+            response = self._request("GET", url, headers=headers)
+            if response.status_code == 200:
+                return response.json()
+            if response.status_code == 400 and "is not completed yet" in response.text:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "Enamine delayed result {} did not complete within {}s".format(
+                            delayed_result_uuid, ENAMINE_DELAYED_RESULT_TIMEOUT_SECONDS
+                        )
+                    )
+                time.sleep(ENAMINE_DELAYED_RESULT_POLL_INTERVAL_SECONDS)
+                continue
+            return handle_response(response)
+
+    def _sync_batch_search(
+        self,
+        url: str,
+        compounds: Union[str, List[str]],
+        currency: str,
+        include: Optional[List[str]],
+        criterias: Optional[dict],
+    ) -> dict:
+        """Run a synchronous (non-delayed) search across batches, merging the results."""
+        merged_results: List[dict] = []
+        for chunk in self._chunks(compounds):
+            body = self._build_body(chunk, currency, include, criterias)
+            response = self._request("POST", url, json=body)
+            result = handle_response(response)
+            if response.status_code != 200:
+                return result
+            merged_results.extend(result["response"].get("results", []))
+        return {"response": {"results": merged_results}}
+
+    def _delayed_batch_search(
+        self,
+        url: str,
+        compounds: Union[str, List[str]],
+        currency: str,
+        include: Optional[List[str]],
+        criterias: Optional[dict],
+    ) -> dict:
+        """Run a delayed-result search across batches, polling each to completion."""
+        headers = {"client-application-uuid": self._client_application_uuid}
+        merged_results: List[dict] = []
+        for chunk in self._chunks(compounds):
+            body = self._build_body(chunk, currency, include, criterias)
+            response = self._request("POST", url, json=body, headers=headers)
+            if response.status_code != 200:
+                return handle_response(response)
+            envelope = self._poll_delayed_result(response.json()["delayedResultUuid"])
+            if "delayedResult" not in envelope:
+                return envelope
+            if not envelope.get("success", False):
+                self.logger.error(
+                    "Enamine delayed search failed: %s", envelope["delayedResult"]
+                )
+                return {"response": envelope}
+            delayed_result = json.loads(envelope["delayedResult"])
+            merged_results.extend(delayed_result.get("results", []))
+        return {"response": {"results": merged_results}}
+
+    def compoundidsearch(
+        self,
+        compound_id: Union[str, List[str]],
+        currency: str = "USD",
+        include: Optional[List[str]] = None,
+        criterias: Optional[dict] = None,
+    ) -> dict:
+        """
+        Search the Enamine catalog by one or multiple Enamine Catalog IDs (e.g. "EN300-...",
+        "Z...", "BBV-...", "PV-...", "EBC-..."). The catalog is implied by the code prefix.
+        This is a synchronous, exact-match search.
 
         Args:
-            code (str): Required -  the compound ID
-            currency (str):  Required -  set to “USD”. Available values: "USD" and "EUR"
-            mode (str): Optional (default is "BB"). Available values: "BB", "SCR", "REAL"
+            compound_id (str or List[str]): one or multiple Enamine Catalog IDs.
+            currency (str): "USD" (default) or "EUR".
+            include (List[str], optional): related products to include, any of
+                "FORMS", "ANALOGS", "EQUIVALENTS".
+            criterias (dict, optional): criteria to filter the results, e.g. {"location": "US"}.
         Returns:
             dict: dictionary containing the search response
         """
-        data = {
-            "code": compound_id,
-            "currency": currency,
-            "mode": catalogue,
-        }
-        response = requests.get(
-            url=self.routes.base_url, params=data, headers=self.headers, cookies={}
+        return self._sync_batch_search(
+            self.routes.codesearch_url, compound_id, currency, include, criterias
         )
-        return response
 
-    @response_handling(success_status_code=200, on_success=default_on_success)
-    @enamine_api_limits
+    def cassearch(
+        self,
+        cas: Union[str, List[str]],
+        catalog: str = "building-blocks",
+        currency: str = "USD",
+        include: Optional[List[str]] = None,
+        criterias: Optional[dict] = None,
+    ) -> dict:
+        """
+        Search the Enamine catalog by one or multiple CAS numbers. Synchronous, exact-match search.
+
+        Args:
+            cas (str or List[str]): one or multiple CAS numbers.
+            catalog (str): catalog to search in, one of "building-blocks" (default),
+                "screening-compounds", "made-building-blocks", "real", "bioactive-compounds".
+            currency (str): "USD" (default) or "EUR".
+            include (List[str], optional): related products to include, any of
+                "FORMS", "ANALOGS", "EQUIVALENTS".
+            criterias (dict, optional): criteria to filter the results, e.g. {"location": "US"}.
+        Returns:
+            dict: dictionary containing the search response
+        """
+        url = self.routes.cassearch_url.format(catalog=catalog)
+        return self._sync_batch_search(url, cas, currency, include, criterias)
+
+    def mfcdsearch(
+        self,
+        mfcd: Union[str, List[str]],
+        catalog: str = "building-blocks",
+        currency: str = "USD",
+        include: Optional[List[str]] = None,
+        criterias: Optional[dict] = None,
+    ) -> dict:
+        """
+        Search the Enamine catalog by one or multiple MFCD numbers. Synchronous, exact-match search.
+
+        Args:
+            mfcd (str or List[str]): one or multiple MFCD numbers.
+            catalog (str): catalog to search in, one of "building-blocks" (default),
+                "screening-compounds", "made-building-blocks", "real", "bioactive-compounds".
+            currency (str): "USD" (default) or "EUR".
+            include (List[str], optional): related products to include, any of
+                "FORMS", "ANALOGS", "EQUIVALENTS".
+            criterias (dict, optional): criteria to filter the results, e.g. {"location": "US"}.
+        Returns:
+            dict: dictionary containing the search response
+        """
+        url = self.routes.mfcdsearch_url.format(catalog=catalog)
+        return self._sync_batch_search(url, mfcd, currency, include, criterias)
+
+    def exactsearch(
+        self,
+        smiles: Union[str, List[str]],
+        catalog: str = "building-blocks",
+        currency: str = "USD",
+        include: Optional[List[str]] = None,
+        criterias: Optional[dict] = None,
+    ) -> dict:
+        """
+        Search the Enamine catalog by one or multiple SMILES, exact match. Uses Enamine's
+        delayed-results mechanism and is polled to completion.
+
+        Args:
+            smiles (str or List[str]): one or multiple SMILES.
+            catalog (str): catalog to search in, one of "building-blocks" (default),
+                "screening-compounds", "made-building-blocks", "real", "bioactive-compounds".
+            currency (str): "USD" (default) or "EUR".
+            include (List[str], optional): related products to include, any of
+                "FORMS", "ANALOGS", "EQUIVALENTS".
+            criterias (dict, optional): criteria to filter the results, e.g. {"location": "US"}.
+        Returns:
+            dict: dictionary containing the search response
+        """
+        url = self.routes.exactsmilessearch_url.format(catalog=catalog)
+        return self._delayed_batch_search(url, smiles, currency, include, criterias)
+
     def substructuresearch(
-        self, smiles: str, currency: str = "USD", catalogue: str = "BB"
-    ) -> requests.models.Response:
+        self,
+        smiles: str,
+        catalog: str = "building-blocks",
+        currency: str = "USD",
+        include: Optional[List[str]] = None,
+        criterias: Optional[dict] = None,
+    ) -> dict:
         """
         This search returns the substructure search results for the queried compound.
+        Only a single query SMILES is supported per call. Uses Enamine's delayed-results
+        mechanism and is polled to completion.
 
         Args:
-            code (str): Required -  the SMILES to search for
-            currency (str):  Required -  set to “USD”. Available values: "USD" and "EUR"
-            mode (str): Optional (default is "BB"). Available values: "BB", "SCR", "REAL"
+            smiles (str): the SMILES to search for.
+            catalog (str): catalog to search in, one of "building-blocks" (default),
+                "screening-compounds", "made-building-blocks", "real", "bioactive-compounds".
+            currency (str): "USD" (default) or "EUR".
+            include (List[str], optional): related products to include, any of
+                "FORMS", "ANALOGS", "EQUIVALENTS".
+            criterias (dict, optional): criteria to filter the results, e.g. {"location": "US"}.
         Returns:
             dict: dictionary containing the search response
         """
-        data = {
-            "code": "search_{}_sub".format(smiles),
-            "currency": currency,
-            "mode": catalogue,
-        }
-        response = requests.get(
-            url=self.routes.base_url, params=data, headers=self.headers, cookies={}
-        )
-        return response
+        url = self.routes.substructuresmilessearch_url.format(catalog=catalog)
+        return self._delayed_batch_search(url, smiles, currency, include, criterias)
 
-    @response_handling(success_status_code=200, on_success=default_on_success)
-    @enamine_api_limits
     def similaritysearch(
         self,
         smiles: str,
+        catalog: str = "building-blocks",
         currency: str = "USD",
         similarity_value: float = 0.8,
-        catalogue: str = "BB",
-    ) -> requests.models.Response:
+        include: Optional[List[str]] = None,
+        criterias: Optional[dict] = None,
+    ) -> dict:
         """
         This search returns the similarity search results for the queried compound.
+        Only a single query SMILES is supported per call. Uses Enamine's delayed-results
+        mechanism and is polled to completion.
 
         Args:
-            code (str): Required -  the SMILES to search for
-            currency (str):  Required -  set to “USD”. Available values: "USD" and "EUR"
-            similarity_value (float):  Optional - default is 0.8. Similarity value used in similarity search.
-            mode (str): Optional (default is "BB"). Available values: "BB", "SCR", "REAL"
+            smiles (str): the SMILES to search for.
+            catalog (str): catalog to search in, one of "building-blocks" (default),
+                "screening-compounds", "made-building-blocks", "real", "bioactive-compounds".
+            currency (str): "USD" (default) or "EUR".
+            similarity_value (float): similarity threshold, default is 0.8.
+            include (List[str], optional): related products to include, any of
+                "FORMS", "ANALOGS", "EQUIVALENTS".
+            criterias (dict, optional): criteria to filter the results, e.g. {"location": "US"}.
         Returns:
             dict: dictionary containing the search response
         """
-        data = {
-            "code": "search_{}_sim".format(smiles),
-            "currency": currency,
-            "sim": similarity_value,
-            "mode": catalogue,
-        }
-        response = requests.get(
-            url=self.routes.base_url, params=data, headers=self.headers, cookies={}
+        url = "{}/{}".format(
+            self.routes.similaritysmilessearch_url.format(catalog=catalog),
+            similarity_value,
         )
-        return response
-
-    @response_handling(success_status_code=200, on_success=default_on_success)
-    @enamine_api_limits
-    def exactsearch(
-        self, smiles: str, currency: str = "USD", catalogue: str = "BB"
-    ) -> requests.models.Response:
-        """
-        This search returns the exact match search results for the queried compound.
-
-        Args:
-            code (str): Required -  the SMILES to search for
-            currency (str):  Required -  set to “USD”. Available values: "USD" and "EUR"
-            mode (str): Optional (default is "BB"). Available values: "BB", "SCR", "REAL"
-        Returns:
-            dict: dictionary containing the search response
-        """
-        data = {
-            "code": "search_{}_exact".format(smiles),
-            "currency": currency,
-            "mode": catalogue,
-        }
-        response = requests.get(
-            url=self.routes.base_url, params=data, headers=self.headers, cookies={}
-        )
-        return response
+        return self._delayed_batch_search(url, smiles, currency, include, criterias)
 
 
 class MCuleWrapper:

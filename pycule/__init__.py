@@ -2,4 +2,4 @@
 __name__ = "Pycule"
 __version__ = "v0.2.2-beta"
 
-from .core import MCuleWrapper, UltimateMCuleWrapper
+from .core import EnamineWrapper, MCuleWrapper, UltimateMCuleWrapper
