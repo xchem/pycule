@@ -1033,7 +1033,7 @@ class UltimateMCuleWrapper:
             dict: dictionary containing the search response
         """
         data = {
-            "compounds": compounds,
+            "compounds": inchi_keys,
             "amount": amount,
             "currency": currency,
             "individual": individual,
@@ -1107,13 +1107,13 @@ class UltimateMCuleWrapper:
         customer_name: str = None,
     ) -> requests.models.Response:
         """
-        Get quotes for compounds from Mcule using different amounts
+        Get a quote for compounds from Mcule using a single amount for all the compounds.
 
         Args:
             inchi_keys (list): list of InChIKeys (returned from search results)
-            amounts (list): list of the amounts as values in mg. Default: 1, Min: 1,
-                            Max: 100.
             delivery_country (str): ISO 3166-1 alpha-2 code of the delivery country.
+            amount (int): the amount value in mg, applied to all compounds. Default: 1,
+                          Min: 1, Max: 100.
             customer_email (str): The customer's email address. By default it will be filled with
                                   the email address associated with the user making the API request
                                   (defined by the token).
@@ -1132,12 +1132,8 @@ class UltimateMCuleWrapper:
         Returns:
             dict: dictionary containing the search response
         """
-        compounds = [
-            {"inchi_key": inchi, "amount": amount}
-            for inchi, amount in zip(inchi_keys, amounts)
-        ]
         data = {
-            "compounds": compounds,
+            "compounds": inchi_keys,
             "amount": amount,
             "delivery_country": delivery_country,
             "customer_email": customer_email,

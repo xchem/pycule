@@ -5,6 +5,77 @@ PyCule
 
 Wrapper to access the MCule and Enamine APIs
 
+## MCule
+
+`MCuleWrapper` talks to the standard [MCule API](https://doc.mcule.com/api)
+(base url `https://mcule.com/api/v1/`). Public endpoints (database files, compound
+details, InChIKey lookup, single query search) work without authentication;
+everything else requires an API access token sent as an `Authorization: Token <token>`
+header. To request a token, email MCule with a summary of your intended use, per
+their docs.
+
+```python
+from pycule import MCuleWrapper
+
+mcule = MCuleWrapper(authorisation_token="your-mcule-token")
+
+mcule.databasefiles()
+mcule.compounddetails("Mcule-1234567")
+mcule.inchikeylookup("IHHITLNORGKBTP-UHFFFAOYSA-N")
+mcule.singlequerysearch("CCO")
+
+# Protected endpoints (require a valid token).
+mcule.compoundavailability("Mcule-1234567")
+mcule.compoundprices("Mcule-1234567")
+mcule.compoundpricesamount("Mcule-1234567", amount=10)
+mcule.multiplequeriessearch(["Mcule-1234567", "CCO"])
+mcule.multiplequerieswithavailability(["Mcule-1234567", "CCO"])
+mcule.similaritysearch("CCO", limit=5, threshold=0.7)
+mcule.substructuresearch("CCO")
+```
+
+Documented rate limits:
+
+| | Burst | Sustained |
+| --- | --- | --- |
+| Anonymous (no token) | 10/min | 100/day |
+| Authenticated (with token) | 20/min | 200/hour |
+
+The [Compound list details](https://doc.mcule.com/api#compound_list_details1) and
+[Quote Request](https://doc.mcule.com/api#quote_request1) (`POST`) endpoints have their
+own, stricter limits — see the docs for details. On a 429 response, check the
+`Retry-After` header/body before retrying.
+
+## MCule ULTIMATE
+
+`UltimateMCuleWrapper` talks to the separate
+[MCule ULTIMATE API](https://doc.mcule.com/doku.php?id=ultimate-api) (base url
+`https://ultimateapp.mcule.com/api/v1/`), which searches MCule's larger
+make-on-demand "Ultimate" compound space. It requires its own access token
+(also requested from MCule by email) and is **not** interchangeable with a
+standard MCule API token.
+
+```python
+from pycule import UltimateMCuleWrapper
+
+ultimate = UltimateMCuleWrapper(authorisation_token="your-ultimate-token")
+
+ultimate.exact_search("CCO")
+ultimate.similarity_search("CCO", limit=5, sim_threshold=0.7)
+ultimate.substructure_search("CCO", limit=5)
+ultimate.price_search_multi(["IHHITLNORGKBTP-UHFFFAOYSA-N"], amounts=[10])
+ultimate.quote_request_multi(
+    ["IHHITLNORGKBTP-UHFFFAOYSA-N"], amounts=[10], delivery_country="GB"
+)
+```
+
+Documented rate limits:
+
+| | Per minute | Per day |
+| --- | --- | --- |
+| Anonymous (no token) | 10 | 100 |
+| Authenticated (with token) | 100 | 1000 |
+
 ## Enamine
 
 `EnamineWrapper` talks to the current [EnamineStore API](https://enaminestore.com/documentation)
