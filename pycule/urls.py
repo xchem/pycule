@@ -6,7 +6,7 @@ from typing import Optional
 
 class EnamineRoutes:
     """
-    Routes for Enamine API service.
+    Routes for the EnamineStore API (see https://enaminestore.com/documentation).
     """
 
     def __init__(self, base_url: Optional[str] = None) -> None:
@@ -14,18 +14,48 @@ class EnamineRoutes:
         Initialize the routes.
         Args:
             base_url (str, optional): base url for the service. If not provided it will default to
-                the environment variable Enamine or https://www.enaminestore.com/api
+                the environment variable ENAMINE_BASE_URL or https://enaminestore.com
         """
         self._base_url = (
             base_url
             if base_url
-            else os.getenv("ENAMINE_BASE_URL", "https://www.enaminestore.com/api")
+            else os.getenv("ENAMINE_BASE_URL", "https://enaminestore.com")
+        )
+        self._update_routes()
+
+    def _update_routes(self) -> None:
+        """Update all the routes."""
+        self.api_v1_url = "{}/{}".format(self._base_url, "api/v1")
+        self.api_v2_url = "{}/{}".format(self._base_url, "api/v2")
+
+        self.signin_url = "{}/{}".format(self.api_v1_url, "auth/as-customer/sign-in")
+        self.refresh_url = "{}/{}".format(self.api_v1_url, "auth/refresh")
+
+        # Code search spans all catalogues (the catalogue is implied by the code prefix).
+        self.codesearch_url = "{}/{}".format(self.api_v2_url, "catalog/search/by/codes")
+        self.cassearch_url = "{}/{}/{}/{}".format(
+            self.api_v2_url, "catalog/search/in", "{catalog}", "by/CASs"
+        )
+        self.mfcdsearch_url = "{}/{}/{}/{}".format(
+            self.api_v2_url, "catalog/search/in", "{catalog}", "by/MFCDs"
+        )
+        self.exactsmilessearch_url = "{}/{}/{}/{}".format(
+            self.api_v2_url, "catalog/search/in", "{catalog}", "by/SMILEs/EXACT"
+        )
+        self.substructuresmilessearch_url = "{}/{}/{}/{}".format(
+            self.api_v2_url, "catalog/search/in", "{catalog}", "by/SMILEs/SUBSTRUCTURE"
+        )
+        self.similaritysmilessearch_url = "{}/{}/{}/{}".format(
+            self.api_v2_url, "catalog/search/in", "{catalog}", "by/SMILEs/SIMILARITY"
+        )
+        self.delayedresult_url = "{}/{}/{}".format(
+            self.api_v2_url, "delayed-results/by/uuid", "{delayed_result_uuid}"
         )
 
     @property
     def base_url(self) -> str:
         """
-        Get the base url for the MCule service.
+        Get the base url for the Enamine service.
         Returns:
             str: base url for the service
         """
@@ -34,11 +64,12 @@ class EnamineRoutes:
     @base_url.setter
     def base_url(self, value: str) -> None:
         """
-        Set the base url for the Mcule service.
+        Set the base url for the Enamine service.
         Args:
-            value (str): bease url to set.
+            value (str): base url to set.
         """
         self._base_url = value
+        self._update_routes()
 
 
 class MCuleRoutes:
