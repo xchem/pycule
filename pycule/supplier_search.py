@@ -3,7 +3,8 @@
 Currently supports Enamine exact SMILES search. Each input row is kept (with all of its
 original columns) and supplier columns are appended at the end. An input row that matches
 several products (e.g. across several catalogues) is repeated once per match; rows with no
-match are kept with empty supplier columns.
+match are kept with empty supplier columns. ``only_favourite_catalogue=True`` instead
+returns one row per input, preferring catalogue order and default-pack cost per mg.
 
 Stereo handling is driven by the ``Racemate_OK`` column (Y/N):
 
@@ -19,6 +20,7 @@ salt forms still match the parent query).
 import argparse
 import getpass
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -50,6 +52,7 @@ SUPPLIER_COLUMNS = [
     "pack_size",
     "catalogue_type",
     "lead_time",
+    "cost_per_mg",
 ]
 
 MATCH_EXACT = "exact"
@@ -95,8 +98,20 @@ def _extract_product_record(result: dict) -> dict:
     """Flatten an Enamine search result into the supplier output columns."""
     product = result.get("product") or {}
     prices = result.get("prices") or {}
-    default = prices.get("default") or {}
+    candidates = [
+        prices.get("default") or {},
+        (prices.get("mg") or {}).get("default") or {},
+        (prices.get("g") or {}).get("default") or {},
+    ]
+    default = next(
+        (
+            pack for pack in candidates
+            if (pack.get("weight") or {}).get("measure") in ("mg", "g")
+        ),
+        {},
+    )
     weight = default.get("weight") or {}
+    delivery = default.get("delivery") or {}
     pack_size = None
     if weight.get("amount") is not None:
         pack_size = "{:g} {}".format(weight["amount"], weight.get("measure", "")).strip()
@@ -106,9 +121,64 @@ def _extract_product_record(result: dict) -> dict:
         "currency": prices.get("currency"),
         "cost": default.get("price"),
         "pack_size": pack_size,
+        "cost_per_mg": _cost_per_mg(default.get("price"), weight),
         "catalogue_type": product.get("catalog"),
-        "lead_time": weight.get("leadTime") or product.get("leadTime"),
+        "lead_time": (
+            delivery.get("leadTime") or weight.get("leadTime") or product.get("leadTime")
+        ),
     }
+
+
+def _mass_in_mg(weight: dict) -> Optional[float]:
+    amount = weight.get("amount")
+    if (
+        isinstance(amount, bool)
+        or not isinstance(amount, (int, float))
+        or not math.isfinite(amount)
+        or amount <= 0
+    ):
+        return None
+    if weight.get("measure") == "mg":
+        return float(amount)
+    if weight.get("measure") == "g":
+        return float(amount) * 1000
+    return None
+
+
+def _cost_per_mg(cost: Optional[float], weight: dict) -> Optional[float]:
+    mass = _mass_in_mg(weight)
+    if (
+        mass is None
+        or not math.isfinite(mass)
+        or isinstance(cost, bool)
+        or not isinstance(cost, (int, float))
+        or not math.isfinite(cost)
+        or cost < 0
+    ):
+        return None
+    unit_cost = cost / mass
+    return unit_cost if math.isfinite(unit_cost) else None
+
+
+def _choose_cheapest_comparable(matches: List[dict]) -> dict:
+    first = matches[0]
+    if len(matches) == 1:
+        return first
+    for record in matches:
+        if (
+            not first["currency"]
+            or record["currency"] != first["currency"]
+            or record["cost_per_mg"] is None
+        ):
+            LOGGER.warning(
+                "Cannot compare cost per mg for %s in '%s': missing/invalid prices "
+                "or mass amounts, or differing currencies; keeping first supplier result %s",
+                first["supplier_SMILES"],
+                first["catalogue_type"],
+                first["supplier_ID"],
+            )
+            return first
+    return min(matches, key=lambda record: record["cost_per_mg"])
 
 
 def _enamine_results(response: dict) -> List[dict]:
@@ -199,6 +269,7 @@ def search_dataframe(
     smiles_column: str = "SMILES",
     racemate_column: str = "Racemate_OK",
     currency: str = "USD",
+    only_favourite_catalogue: bool = False,
 ) -> pd.DataFrame:
     """
     Search Enamine (exact match) for every SMILES in ``df`` across ``catalogues``.
@@ -206,17 +277,23 @@ def search_dataframe(
     Args:
         df (pd.DataFrame): input designs. All columns are retained.
         wrapper (EnamineWrapper): authenticated Enamine API wrapper.
-        catalogues (Sequence[str]): Enamine catalogues to search, any of ENAMINE_CATALOGUES.
+        catalogues (Sequence[str]): Enamine catalogues in descending preference order.
         smiles_column (str): column holding the query SMILES.
         racemate_column (str): column holding Y/N; Y allows a flat (stereo-stripped)
             match when there is no exact stereo match.
         currency (str): "USD" or "EUR".
+        only_favourite_catalogue (bool): return exactly one row per input row. Prefer
+            exact stereo matches across all catalogues, then the first matching
+            catalogue, then the lowest default-pack cost per mg in the same currency. If prices
+            cannot be compared, keep the first result with a warning.
     Returns:
         pd.DataFrame: input columns followed by SUPPLIER_COLUMNS, one row per match
         (or a single row with empty supplier columns when nothing matched).
     """
     if isinstance(catalogues, str):
         catalogues = [catalogues]
+    catalogues = list(dict.fromkeys(catalogues))
+    catalogue_rank = {catalogue: index for index, catalogue in enumerate(catalogues)}
     unknown = [c for c in catalogues if c not in ENAMINE_CATALOGUES]
     if unknown:
         raise ValueError(
@@ -267,11 +344,25 @@ def search_dataframe(
         if not matches and racemate_ok:
             match_type, matches = MATCH_FLAT, by_flat.get(keys[1], [])
         seen = set()
-        for record in matches:
+        unique_matches = []
+        for record in sorted(
+            matches,
+            key=lambda item: catalogue_rank.get(item["catalogue_type"], len(catalogues)),
+        ):
             identity = (record["catalogue_type"], record["supplier_ID"])
             if identity in seen:
                 continue
             seen.add(identity)
+            unique_matches.append(record)
+        if only_favourite_catalogue and unique_matches:
+            favourite = unique_matches[0]["catalogue_type"]
+            unique_matches = [
+                _choose_cheapest_comparable([
+                    record for record in unique_matches
+                    if record["catalogue_type"] == favourite
+                ])
+            ]
+        for record in unique_matches:
             supplier = {c: record.get(c) for c in SUPPLIER_COLUMNS}
             supplier["match_type"] = match_type
             rows.append({**base, **supplier})
@@ -313,8 +404,9 @@ def search_file(
     racemate_column: str = "Racemate_OK",
     currency: str = "USD",
     sheet_name=0,
+    only_favourite_catalogue: bool = False,
 ) -> pd.DataFrame:
-    """Read ``input_path``, run :func:`search_dataframe` and write ``output_path``."""
+    """Read, search and write a table; optionally return one preferred match per input row."""
     df = read_table(input_path, sheet_name=sheet_name)
     result = search_dataframe(
         df,
@@ -323,6 +415,7 @@ def search_file(
         smiles_column=smiles_column,
         racemate_column=racemate_column,
         currency=currency,
+        only_favourite_catalogue=only_favourite_catalogue,
     )
     write_table(result, output_path)
     return result
@@ -355,7 +448,15 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
         nargs="+",
         default=["building-blocks"],
         choices=ENAMINE_CATALOGUES,
-        help="Enamine catalogue(s) to search (default: building-blocks)",
+        help="Enamine catalogue(s) in preference order (default: building-blocks)",
+    )
+    parser.add_argument(
+        "--only-favourite-catalogue",
+        action="store_true",
+        help=(
+            "Return one row per input: prefer exact matches, then catalogue order, "
+            "then lowest default-pack cost per mg (same currency)"
+        ),
     )
     parser.add_argument("--smiles-column", default="SMILES")
     parser.add_argument("--racemate-column", default="Racemate_OK")
@@ -398,6 +499,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         racemate_column=args.racemate_column,
         currency=args.currency,
         sheet_name=args.sheet,
+        only_favourite_catalogue=args.only_favourite_catalogue,
     )
     matched = result["supplier_ID"].notna().sum()
     print("Wrote {} rows ({} supplier matches) to {}".format(len(result), matched, output))

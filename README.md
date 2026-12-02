@@ -118,9 +118,32 @@ the real limits are known, this can be tightened up in
 Searches Enamine (exact SMILES match) for every SMILES in an Excel/CSV file of designs.
 All input columns (e.g. scores) are kept, and supplier columns are appended at the end:
 `supplier_ID`, `supplier_SMILES`, `match_type`, `currency`, `cost`, `pack_size`,
-`catalogue_type`, `lead_time`. `cost`/`pack_size`/`lead_time` are Enamine's default pack.
+`catalogue_type`, `lead_time`, `cost_per_mg`. `cost` and `pack_size` use Enamine's default mass pack,
+supporting both `prices.default` and unit-grouped `prices.mg.default` / `prices.g.default`.
+The existing top-level mass default is preferred, otherwise mg then g. Volume packs
+(`ul`) are not used; unavailable mass-pack prices remain empty. `lead_time` uses the
+selected pack's delivery/weight information, falling back to the product's lead time.
+`cost_per_mg` is the default pack's total cost divided by its mass in mg (1 g = 1,000 mg),
+in the reported currency. It remains empty for missing/invalid prices or mass amounts.
 An input row that matches several products (e.g. across several catalogues) is repeated
 once per match; unmatched rows are kept with empty supplier columns.
+Catalogue list order determines preference and output match order.
+
+Add `--only-favourite-catalogue` to return **exactly one output row per input row**,
+preserving input order and duplicates. Selection is:
+
+1. Exact stereo matches across all catalogues; flat matches only if none exists and
+   `Racemate_OK` is `Y`.
+2. The first catalogue in the supplied list containing an acceptable match.
+3. The lowest default-pack **cost per mg** within that catalogue, only when all candidate
+   unit prices are available and currencies agree. Different pack sizes are comparable:
+   USD 50 / 100 mg (0.50/mg) ranks ahead of USD 10 / 10 mg (1.00/mg).
+
+If prices are missing or incomparable, the first supplier result is retained with a
+warning. Equal unit prices retain the first result. Original `cost` and `pack_size` remain
+unchanged; this comparison does not imply that smaller quantities can be bought at the
+larger pack's unit price. Rows without a match retain empty supplier
+columns. Without this flag, all acceptable matches are returned as before.
 
 Stereo handling uses the `Racemate_OK` column:
 
@@ -139,12 +162,13 @@ export ENAMINE_EMAIL="you@example.com"
 export ENAMINE_PASSWORD="your-password"   # prompted for if not set
 
 pycule-search inputs/designs.xlsx -o outputs/designs_enamine.xlsx \
-    -c building-blocks real
+    -c building-blocks real --only-favourite-catalogue
 ```
 
 Options: `-c/--catalogue` (one or more of `building-blocks`, `screening-compounds`,
 `made-building-blocks`, `real`, `bioactive-compounds`; default `building-blocks`),
 `--smiles-column`, `--racemate-column`, `--sheet`, `--currency USD|EUR`, `--batch-size`.
+`--only-favourite-catalogue` enables the one-row-per-input mode (off by default).
 Output defaults to `<input>_enamine_exact.xlsx`; use a `.csv` extension for CSV.
 
 From Python:
@@ -158,5 +182,8 @@ df = search_file(
     "outputs/designs_enamine.xlsx",
     enamine,
     catalogues=["building-blocks", "real"],
+    only_favourite_catalogue=True,
 )
 ```
+
+The same `only_favourite_catalogue` argument is supported by `search_dataframe`.
