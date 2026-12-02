@@ -119,7 +119,7 @@ class EnamineWrapper:
 
     @enamine_rate_limit_retry
     def _http(self, method: str, url: str, **kwargs) -> requests.models.Response:
-        """Perform a single authenticated HTTP call, retrying on HTTP 429."""
+        """Perform an authenticated HTTP call, retrying throttling and transient 5xx errors."""
         cookies = kwargs.pop("cookies", {})
         cookies["ENAMINESTOREAUTH"] = self._auth_token
         return requests.request(method=method, url=url, cookies=cookies, **kwargs)

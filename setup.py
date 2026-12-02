@@ -21,8 +21,14 @@ setup(
     install_requires=[
         "requests>=2.24.0",
         "ratelimit>=2.2.1",
+        "pandas>=2.0",
+        "openpyxl>=3.1",
+        "rdkit>=2023.9.1",
     ],
     packages=find_packages(),
+    entry_points={
+        "console_scripts": ["pycule-search=pycule.supplier_search:main"],
+    },
     url="https://github.com/xchem/pycule.git",
     classifiers=[
         "Intended Audience :: Developers",

@@ -17,7 +17,7 @@ MCULE_MAXIMUM_REQUESTS_PER_DAY = 1000
 
 # Enamine does not currently publish its API rate limits, so rather than
 # pre-emptively throttling on guessed numbers, requests are retried with
-# exponential backoff whenever an HTTP 429 (Too Many Requests) is hit.
+# exponential backoff on HTTP 429 and transient server errors.
 ENAMINE_RATE_LIMIT_MAX_RETRIES = 5
 ENAMINE_RATE_LIMIT_INITIAL_BACKOFF_SECONDS = 1.0
 ENAMINE_RATE_LIMIT_BACKOFF_MULTIPLIER = 2.0
@@ -39,7 +39,7 @@ class RequestTimeoutNotElapsed(RuntimeError):
 def enamine_rate_limit_retry(function: Callable) -> Callable:
     """
     Decorator that retries a request with exponential backoff whenever the
-    Enamine API responds with HTTP 429 (Too Many Requests).
+    Enamine API responds with HTTP 429 or a transient HTTP 500/502/503/504.
 
     Enamine does not publish its current rate limits, so this reacts to
     throttling as it is encountered (honouring a "Retry-After" header when
@@ -56,7 +56,7 @@ def enamine_rate_limit_retry(function: Callable) -> Callable:
         backoff = ENAMINE_RATE_LIMIT_INITIAL_BACKOFF_SECONDS
         response = function(*args, **kwargs)
         for attempt in range(1, ENAMINE_RATE_LIMIT_MAX_RETRIES + 1):
-            if response.status_code != 429:
+            if response.status_code not in (429, 500, 502, 503, 504):
                 return response
             retry_after = response.headers.get("Retry-After")
             try:
@@ -64,7 +64,8 @@ def enamine_rate_limit_retry(function: Callable) -> Callable:
             except ValueError:
                 wait_seconds = backoff
             LOGGER.warning(
-                "Enamine API rate limit hit (attempt %s/%s). Waiting %.1fs before retrying.",
+                "Enamine API HTTP %s (retry %s/%s). Waiting %.1fs before retrying.",
+                response.status_code,
                 attempt,
                 ENAMINE_RATE_LIMIT_MAX_RETRIES,
                 wait_seconds,

@@ -10,3 +10,4 @@ except PackageNotFoundError:
     __version__ = "unknown"
 
 from .core import EnamineWrapper, MCuleWrapper, UltimateMCuleWrapper
+from .supplier_search import search_dataframe, search_file

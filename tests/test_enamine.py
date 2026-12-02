@@ -3,6 +3,7 @@ import json
 from unittest.mock import patch
 
 import requests
+import pytest
 
 from pycule.core import EnamineWrapper
 
@@ -99,6 +100,45 @@ def test_rate_limit_429_is_retried_with_backoff(mock_post, mock_request, mock_sl
     assert mock_request.call_count == 3
     assert mock_sleep.call_count == 2
     assert result["response"]["results"][0]["product"]["code"] == "EN300-1"
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+@patch("pycule.decorators.time.sleep")
+@patch("pycule.core.requests.request")
+def test_transient_server_error_retries_same_request(mock_request, mock_sleep, status):
+    wrapper = _make_wrapper()
+    failure = FakeResponse(status)
+    success = FakeResponse(200)
+    mock_request.side_effect = [failure, success]
+
+    assert wrapper._http("GET", "https://example.test/result") is success
+    assert mock_request.call_count == 2
+    assert mock_request.call_args_list[0] == mock_request.call_args_list[1]
+    mock_sleep.assert_called_once_with(1.0)
+
+
+@patch("pycule.decorators.time.sleep")
+@patch("pycule.core.requests.request")
+def test_persistent_server_error_stops_after_retry_limit(mock_request, mock_sleep):
+    from pycule.decorators import ENAMINE_RATE_LIMIT_MAX_RETRIES
+
+    wrapper = _make_wrapper()
+    failure = FakeResponse(500)
+    mock_request.return_value = failure
+
+    assert wrapper._http("GET", "https://example.test/result") is failure
+    assert mock_request.call_count == ENAMINE_RATE_LIMIT_MAX_RETRIES + 1
+    assert mock_sleep.call_count == ENAMINE_RATE_LIMIT_MAX_RETRIES
+
+
+@patch("pycule.decorators.time.sleep")
+@patch("pycule.core.requests.request")
+def test_bad_request_is_not_retried(mock_request, mock_sleep):
+    failure = FakeResponse(400)
+    mock_request.return_value = failure
+    assert _make_wrapper()._http("GET", "https://example.test/result") is failure
+    mock_request.assert_called_once()
+    mock_sleep.assert_not_called()
 
 
 @patch("pycule.core.time.sleep", return_value=None)
