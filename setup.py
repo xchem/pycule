@@ -1,17 +1,7 @@
 #!/usr/bin/env python
-import io
 import os
-import re
 
 from setuptools import setup, find_packages
-
-version_match = re.search(
-    r'__version__\s*=\s*[\'"]([^\'"]*)[\'"]',
-    io.open("pycule/__init__.py", encoding="utf_8_sig").read(),
-)
-if version_match is None:
-    raise ValueError("Version could not be determined")
-__version__ = version_match.group(1)
 
 if os.path.exists("README.md"):
     long_description = open("README.md").read()
@@ -20,7 +10,7 @@ else:
 
 setup(
     name="PyCule",
-    version=__version__,
+    use_scm_version=True,
     author="Warren Thompson",
     author_email="waztom@gmail.com",
     py_modules=["PyCule"],

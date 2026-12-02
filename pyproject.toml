@@ -1,0 +1,8 @@
+[build-system]
+requires = ["setuptools>=64", "setuptools_scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools_scm]
+# Fall back gracefully (e.g. installing from a tarball/zip with no .git metadata)
+# instead of hard-failing when no git tag history is available.
+fallback_version = "0.0.0"

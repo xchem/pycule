@@ -14,14 +14,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # setuptools_scm derives the package version from the git tag;
+          # a shallow clone wouldn't reliably see it.
+          fetch-depth: 0
       - name: Python setup
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Build dist
         run: |
-          python -m pip install --upgrade pip setuptools
-          python setup.py sdist
+          python -m pip install --upgrade pip build
+          python -m build --sdist
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
