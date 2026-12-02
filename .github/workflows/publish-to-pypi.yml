@@ -2,30 +2,22 @@ name: Release to PyPI
 
 on:
   push:
-    branches:
-      - master
+    tags:
+      - "v*"
 
 jobs:
   build-and-publish:
     name: Build and publish pycule on PyPI
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     permissions:
       id-token: write
-    strategy:
-      max-parallel: 3
-      matrix:
-        python-version:
-          - "3.11"
-          - "3.12"
-        os:
-          - ubuntu-latest
 
     steps:
-      - uses: actions/checkout@master
-      - name: Python setup ${{ matrix.python-version }}
+      - uses: actions/checkout@v4
+      - name: Python setup
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
       - name: Build dist
         run: |
           python -m pip install --upgrade pip setuptools
@@ -33,7 +25,6 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          # The sdist built by each matrix entry is identical (it isn't tied to a
-          # Python version), so the second matrix job's upload is a harmless
-          # duplicate rather than a failure.
+          # Defensive no-op if this exact tag/version was already published
+          # (e.g. a re-run), rather than a hard failure.
           skip-existing: true
